@@ -1,6 +1,7 @@
 # pylint: disable=too-many-positional-arguments
 import abc
-from typing import List, Tuple, Optional
+from dataclasses import dataclass
+from typing import Dict, List, Tuple, Optional
 import logging
 import json
 import random
@@ -320,3 +321,120 @@ class ShareGPT(Data):
             logger.debug(f"Generating {len(self.data)} requests instead of {size} requests.")
             return self.data
         return random.sample(self.data, size)
+
+
+@dataclass
+class SessionTurn:
+    user: str
+    user_len: int
+    # The recorded reply: the history of later turns unless the replies the server generated replace it.
+    assistant: str
+    output_len: int
+
+
+@dataclass
+class Session:
+    session_id: str
+    conversation_id: str
+    turns: List[SessionTurn]
+    system_prompt: Optional[str] = None
+    system_prompt_len: int = 0
+
+    def history(self, turn: int, replies: Optional[List[str]] = None) -> List[Dict[str, str]]:
+        """Messages sent before the user message of ``turn``; ``replies`` replace the recorded replies."""
+        messages = [{"role": "system", "content": self.system_prompt}] if self.system_prompt else []
+        for i, prior in enumerate(self.turns[:turn]):
+            messages.append({"role": "user", "content": prior.user})
+            messages.append({"role": "assistant", "content": replies[i] if replies else prior.assistant})
+        return messages
+
+    def prompt_len(self, turn: int) -> int:
+        """Prompt tokens of ``turn``, not counting the tokens the chat template adds."""
+        prior = sum(t.user_len + t.output_len for t in self.turns[:turn])
+        return self.system_prompt_len + prior + self.turns[turn].user_len
+
+
+def generate_system_prompts(tokenizer: PreTrainedTokenizerBase, num_groups: int, num_tokens: int) -> List[str]:
+    """Random system prompts of about ``num_tokens`` tokens that differ from their first tokens on."""
+    prompts = []
+    for group in range(num_groups):
+        filler = [random.randrange(tokenizer.vocab_size) for _ in range(num_tokens)]
+        text = f"Group {group} instructions: " + tokenizer.decode(filler, skip_special_tokens=True)
+        prompts.append(tokenizer.decode(tokenizer.encode(text, add_special_tokens=False)[:num_tokens]))
+    return prompts
+
+
+class ShareGPTSessions:
+    """Multi-turn sessions from a ShareGPT-formatted file: one per conversation, its human turns in order."""
+
+    def __init__(
+        self,
+        filename: str,
+        tokenizer: PreTrainedTokenizerBase,
+        max_turns: Optional[int] = None,
+        max_context_tokens: Optional[int] = None,
+        max_output_tokens: Optional[int] = None,
+        system_prompts: Optional[List[str]] = None,
+    ) -> None:
+        self.tokenizer = tokenizer
+        self.max_turns = max_turns
+        self.max_context_tokens = max_context_tokens
+        self.max_output_tokens = max_output_tokens
+        self.system_prompts = system_prompts or []
+        self.system_prompt_lens = [len(tokenizer.encode(p, add_special_tokens=False)) for p in self.system_prompts]
+        with open(filename) as f:
+            self.conversations = [c for c in json.load(f) if len(c["conversations"]) >= 2]
+
+    def _token_len(self, text: str) -> int:
+        return len(self.tokenizer.encode(text, add_special_tokens=False))
+
+    def _turns(self, messages: List[Dict[str, str]], system_prompt_len: int) -> List[SessionTurn]:
+        start = next((i for i, m in enumerate(messages) if m["from"] == "human"), len(messages))
+        turns: List[SessionTurn] = []
+        context = system_prompt_len
+        for i in range(start, len(messages) - 1, 2):
+            if messages[i]["from"] != "human" or messages[i + 1]["from"] != "gpt":
+                break
+            if self.max_turns is not None and len(turns) == self.max_turns:
+                break
+            user = messages[i]["value"]
+            assistant = messages[i + 1]["value"]
+            user_len = self._token_len(user)
+            output_len = self._token_len(assistant)
+            if self.max_output_tokens is not None and output_len > self.max_output_tokens:
+                assistant_ids = self.tokenizer.encode(assistant, add_special_tokens=False)
+                assistant = self.tokenizer.decode(assistant_ids[: self.max_output_tokens])
+                output_len = min(self._token_len(assistant), self.max_output_tokens)
+            if user_len == 0 or output_len == 0:
+                break
+            if self.max_context_tokens is not None and context + user_len + output_len > self.max_context_tokens:
+                break
+            turns.append(SessionTurn(user, user_len, assistant, output_len))
+            context += user_len + output_len
+        return turns
+
+    def generate_sessions(self, size: int) -> List[Session]:
+        sessions: List[Session] = []
+        for index in random.sample(range(len(self.conversations)), len(self.conversations)):
+            if len(sessions) == size:
+                break
+            conversation = self.conversations[index]
+            group = len(sessions) % len(self.system_prompts) if self.system_prompts else None
+            system_prompt = self.system_prompts[group] if group is not None else None
+            system_prompt_len = self.system_prompt_lens[group] if group is not None else 0
+            turns = self._turns(conversation["conversations"], system_prompt_len)
+            if not turns:
+                continue
+            conversation_id = conversation.get("id", str(index))
+            sessions.append(
+                Session(
+                    session_id=f"session-{len(sessions)}-{conversation_id}",
+                    conversation_id=conversation_id,
+                    turns=turns,
+                    system_prompt=system_prompt,
+                    system_prompt_len=system_prompt_len,
+                )
+            )
+        if len(sessions) < size:
+            logger.warning(f"Generating {len(sessions)} sessions instead of {size} sessions.")
+        return sessions

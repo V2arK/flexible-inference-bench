@@ -76,6 +76,32 @@ After benchmarking, the results are saved to `output-file.json` (or specified by
 | `--temperature` (`--temp`) | Temperature to use for sampling. Defaults to 0.0. |
 | `--top-p` | Top-P to use for sampling. Defaults to None, or 1.0 for backends which require it to be specified. |
 | `--top-k` | Top-K to use for sampling. Defaults to None. |
+| `--multi-turn` | Replay ShareGPT conversations as multi-turn chat sessions (`openai-chat` backend). Each session sends its human turns in order, with the earlier turns as history. |
+| `--num-sessions` | Number of sessions to replay with `--multi-turn`. Session start times follow the request distribution; `--max-concurrent` bounds the requests in flight. |
+| `--max-turns-per-session` | Cap on the turns replayed per session. |
+| `--session-max-context-tokens` | End a session before the turn whose prompt plus output would exceed this many tokens. |
+| `--session-max-output-tokens` | Cap on each turn's output tokens (the recorded reply is cut to the same length). |
+| `--session-history` | `generated` (default): history carries the replies the server generated, as a real client's does. `recorded`: the dataset's replies, so every run sends identical prompts. |
+| `--session-think-time` | Seconds a session waits after a response before its next turn. Default: 0. |
+| `--session-header` | Header carrying the session id on every request of a session. Default: `X-Session-Id`; an empty string sends none. |
+| `--system-prompt-len` | Tokens of a random system prompt prepended to every session. Default: 0 (none). |
+| `--system-prompt-groups` | Number of distinct system prompts, assigned round-robin, so the sessions of a group share a prefix. Default: 1. |
+| `--record-response-header` | Response header to record per request (repeatable), e.g. `x-smg-routed-worker-id`. |
+
+### Multi-turn sessions
+
+```bash
+fib benchmark --backend openai-chat --base-url http://localhost:8000 --endpoint /v1/chat/completions \
+    --dataset sharegpt --multi-turn --num-sessions 200 --max-turns-per-session 8 \
+    --session-max-context-tokens 16000 --system-prompt-len 2000 --system-prompt-groups 4 \
+    --request-rate 2 --max-concurrent 32 --disable-thinking \
+    --record-response-header x-smg-routed-worker-id --output-file sessions.json
+```
+
+Each output records its `session_id`, `turn`, the `cached_tokens` the server reported in
+`usage.prompt_tokens_details` and the recorded response headers; `fib analyse` prints the prefix cache hit rate
+(cached over prompt tokens) when the server reports cached tokens. vLLM reports them only when started with
+`--enable-prompt-tokens-details`.
 
 ### JSON Schema Support
 
