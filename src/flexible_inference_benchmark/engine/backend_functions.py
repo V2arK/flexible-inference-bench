@@ -60,6 +60,10 @@ class RequestFuncInput(BaseModel):
     force_new_grpc_connection: bool = False
     force_new_http_connection: bool = False
     http_connection_pool_limit: Optional[int] = None
+    # Chat messages sent before the user message built from `prompt` (multi-turn sessions)
+    history: List[Dict[str, str]] = Field(default_factory=list)
+    extra_headers: Dict[str, str] = Field(default_factory=dict)
+    record_response_headers: List[str] = Field(default_factory=list)
 
 
 class RequestFuncOutput(BaseModel):
@@ -71,6 +75,11 @@ class RequestFuncOutput(BaseModel):
     prompt_len: int = 0
     error: str = ""
     output_len: Optional[int] = None
+    # usage.prompt_tokens_details.cached_tokens; vLLM reports it with --enable-prompt-tokens-details
+    cached_tokens: Optional[int] = None
+    response_headers: Dict[str, str] = Field(default_factory=dict)
+    session_id: Optional[str] = None
+    turn: Optional[int] = None
 
 
 class GrpcChannelPool:
@@ -1133,7 +1142,8 @@ async def async_request_openai_chat_completions(
 
             payload = {
                 "model": request_func_input.model,
-                "messages": [{"role": "user", "content": content_body}],
+                "messages": request_func_input.history
+                + [{"role": "user", "content": content_body}],
                 "max_tokens": request_func_input.output_len,
                 "stream": request_func_input.stream,
                 "ignore_eos": request_func_input.ignore_eos,
@@ -1167,6 +1177,7 @@ async def async_request_openai_chat_completions(
                 {
                     "Content-Type": "application/json",
                     "Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}",
+                    **request_func_input.extra_headers,
                 },
             )
 
@@ -1192,6 +1203,11 @@ async def async_request_openai_chat_completions(
                         headers=headers,
                         ssl=request_func_input.ssl,
                     ) as response:
+                        output.response_headers = {
+                            name: response.headers[name]
+                            for name in request_func_input.record_response_headers
+                            if name in response.headers
+                        }
                         if response.status == 200:
                             latency = 0.0
                             response_success_span = (
@@ -1282,6 +1298,19 @@ async def async_request_openai_chat_completions(
                                                         "fib.prompt_tokens",
                                                         output.prompt_len,
                                                     )
+                                            prompt_details = (
+                                                data["usage"].get(
+                                                    "prompt_tokens_details"
+                                                )
+                                                or {}
+                                            )
+                                            if (
+                                                prompt_details.get("cached_tokens")
+                                                is not None
+                                            ):
+                                                output.cached_tokens = int(
+                                                    prompt_details["cached_tokens"]
+                                                )
 
                             output.generated_text = generated_text
                             output.success = True

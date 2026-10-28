@@ -1,10 +1,12 @@
 # pylint: disable=too-many-positional-arguments
 import asyncio
+import itertools
 import logging
 import uuid
 from typing import List, Tuple, Callable, Optional, Any, Coroutine, Union, Dict
 import random
 from tqdm import tqdm
+from flexible_inference_benchmark.engine.data import Session, SessionTurn
 from flexible_inference_benchmark.engine.backend_functions import (
     ASYNC_REQUEST_FUNCS,
     RequestFuncInput,
@@ -200,27 +202,7 @@ class Client:
         )
         pbar = None if self.disable_tqdm else tqdm(total=len(data))
 
-        # Initialize connection pools based on backend type
-        if self.backend in GRPC_BACKENDS and not self.force_new_grpc_connection:
-            pool_size = self.max_concurrent if self.max_concurrent else 1
-            mode_str = (
-                "lazy (connections on-demand)"
-                if self.lazy_grpc_connection
-                else "eager (pre-established)"
-            )
-            logger.info(
-                f"Initializing gRPC channel pool with {pool_size} channels ({mode_str})"
-            )
-            await initialize_grpc_channel_pool(
-                self.api_url, pool_size, lazy=self.lazy_grpc_connection
-            )
-        elif self.backend not in GRPC_BACKENDS and not self.force_new_http_connection:
-            pool_size = self.max_concurrent if self.max_concurrent else 100
-            base_url = _extract_base_url(self.api_url)
-            logger.info(
-                f"Initializing HTTP session pool with limit={pool_size} for {base_url}"
-            )
-            await initialize_http_session_pool(base_url, pool_size, force_close=False)
+        await self._open_connection_pools()
 
         request_func_inputs = [
             RequestFuncInput(
@@ -283,13 +265,156 @@ class Client:
                     ]
                 )
         finally:
-            # Clean up connection pools after benchmark completes
-            if self.backend in GRPC_BACKENDS and not self.force_new_grpc_connection:
-                await close_grpc_channel_pools()
-            elif (
-                self.backend not in GRPC_BACKENDS and not self.force_new_http_connection
-            ):
-                await close_http_session_pools()
+            await self._close_connection_pools()
+
+    async def benchmark_sessions(
+        self,
+        sessions: List[Session],
+        start_times: List[float],
+        session_header: Optional[str],
+        record_response_headers: List[str],
+        think_time: float,
+        replay_generated: bool = True,
+    ) -> Tuple[List[Tuple[str, int, int]], List[RequestFuncOutput]]:
+        """Replay every session from its start time, one turn after the other; sessions interleave.
+
+        With ``replay_generated`` a turn's history carries the replies the server generated, as a real
+        client's would (a failed turn falls back to its recorded reply); otherwise the recorded replies.
+        Returns each request's (prompt, prompt_len, output_len) and its output, in session and turn order.
+        """
+        assert len(sessions) == len(
+            start_times
+        ), "Sessions and start times must have the same length"
+        pbar = (
+            None
+            if self.disable_tqdm
+            else tqdm(total=sum(len(s.turns) for s in sessions))
+        )
+        sema = (
+            asyncio.BoundedSemaphore(self.max_concurrent)
+            if self.max_concurrent
+            else None
+        )
+        first_indices = list(
+            itertools.accumulate([0] + [len(s.turns) for s in sessions[:-1]])
+        )
+
+        async def run_session(
+            session: Session, start_time: float, first_idx: int
+        ) -> List[RequestFuncOutput]:
+            await asyncio.sleep(start_time)
+            outputs = []
+            replies: List[str] = []
+            for turn_idx, turn in enumerate(session.turns):
+                request = self._session_request_input(
+                    session,
+                    turn_idx,
+                    turn,
+                    replies if replay_generated else None,
+                    session_header,
+                    record_response_headers,
+                )
+                output = await self.send_request(
+                    first_idx + turn_idx, request, 0, pbar, sema
+                )
+                assert isinstance(output, RequestFuncOutput)
+                output.session_id = session.session_id
+                output.turn = turn_idx
+                outputs.append(output)
+                replies.append(
+                    output.generated_text if output.success else turn.assistant
+                )
+                if think_time:
+                    await asyncio.sleep(think_time)
+            return outputs
+
+        await self._open_connection_pools()
+        try:
+            per_session = await asyncio.gather(
+                *[
+                    run_session(s, t, i)
+                    for s, t, i in zip(sessions, start_times, first_indices)
+                ]
+            )
+        finally:
+            await self._close_connection_pools()
+
+        inputs = [
+            (turn.user, session.prompt_len(turn_idx), turn.output_len)
+            for session in sessions
+            for turn_idx, turn in enumerate(session.turns)
+        ]
+        return inputs, [output for outputs in per_session for output in outputs]
+
+    def _session_request_input(
+        self,
+        session: Session,
+        turn_idx: int,
+        turn: SessionTurn,
+        replies: Optional[List[str]],
+        session_header: Optional[str],
+        record_response_headers: List[str],
+    ) -> RequestFuncInput:
+        return RequestFuncInput(
+            prompt=turn.user,
+            media=[],
+            api_url=self.api_url,
+            prompt_len=session.prompt_len(turn_idx),
+            output_len=turn.output_len,
+            model=self.model_id,
+            best_of=self.best_of,
+            use_beam_search=self.use_beam_search,
+            ssl=self.ssl,
+            ignore_eos=self.ignore_eos,
+            stream=self.stream,
+            cookies=self.cookies,
+            logprobs=self.logprobs,
+            temperature=self.temperature,
+            top_p=self.top_p,
+            top_k=self.top_k,
+            run_id=self.run_id,
+            json_response=self.json_response,
+            custom_prompt=self.custom_prompt,
+            disable_thinking=self.disable_thinking,
+            json_schema=self.json_schema,
+            include_schema_in_prompt=self.include_schema_in_prompt,
+            force_new_grpc_connection=self.force_new_grpc_connection,
+            force_new_http_connection=self.force_new_http_connection,
+            http_connection_pool_limit=self.max_concurrent,
+            history=session.history(turn_idx, replies),
+            extra_headers=(
+                {session_header: session.session_id} if session_header else {}
+            ),
+            record_response_headers=record_response_headers,
+        )
+
+    async def _open_connection_pools(self) -> None:
+        if self.backend in GRPC_BACKENDS and not self.force_new_grpc_connection:
+            pool_size = self.max_concurrent if self.max_concurrent else 1
+            mode_str = (
+                "lazy (connections on-demand)"
+                if self.lazy_grpc_connection
+                else "eager (pre-established)"
+            )
+            logger.info(
+                f"Initializing gRPC channel pool with {pool_size} channels ({mode_str})"
+            )
+            await initialize_grpc_channel_pool(
+                self.api_url, pool_size, lazy=self.lazy_grpc_connection
+            )
+        elif self.backend not in GRPC_BACKENDS and not self.force_new_http_connection:
+            pool_size = self.max_concurrent if self.max_concurrent else 100
+            base_url = _extract_base_url(self.api_url)
+            logger.info(
+                f"Initializing HTTP session pool with limit={pool_size} for {base_url}"
+            )
+            await initialize_http_session_pool(base_url, pool_size, force_close=False)
+
+    async def _close_connection_pools(self) -> None:
+        if self.backend in GRPC_BACKENDS and not self.force_new_grpc_connection:
+            await close_grpc_channel_pools()
+        elif self.backend not in GRPC_BACKENDS and not self.force_new_http_connection:
+            await close_http_session_pools()
 
     async def validate_url_endpoint(
         self, request: Tuple[str, int, int], media_item: List[str]

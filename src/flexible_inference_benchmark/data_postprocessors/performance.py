@@ -80,6 +80,15 @@ def calculate_metrics(input_requests, outputs, benchmark_duration, tokenizer, st
         print("{:<40} {:<10.2f}".format("P99 ITL (ms):", p99_itl_ms))
         print("=" * 50)
 
+    # Only servers that report usage.prompt_tokens_details give a cached token count.
+    cache_reported = [o for o in outputs if o["success"] and o.get("cached_tokens") is not None]
+    cached_prompt_tokens = sum(o["prompt_len"] for o in cache_reported)
+    prefix_cache_hit_rate = (
+        sum(o["cached_tokens"] for o in cache_reported) / cached_prompt_tokens if cached_prompt_tokens else None
+    )
+    if prefix_cache_hit_rate is not None:
+        print("{:<40} {:<10.4f}".format("Prefix cache hit rate:", prefix_cache_hit_rate))
+
     metrics = {
         "successful_requests": completed,
         "duration": benchmark_duration,
@@ -97,6 +106,7 @@ def calculate_metrics(input_requests, outputs, benchmark_duration, tokenizer, st
         "mean_itl": mean_itl_ms,
         "median_itl": median_itl_ms,
         "p99_itl": p99_itl_ms,
+        "prefix_cache_hit_rate": prefix_cache_hit_rate,
     }
 
     if export_json:

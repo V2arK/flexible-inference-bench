@@ -33,7 +33,13 @@ from flexible_inference_benchmark.utils.utils import (
 )
 from flexible_inference_benchmark.utils.tokenizer import select_tokenizer
 from flexible_inference_benchmark.utils.image_preprocesing import change_image_pixels
-from flexible_inference_benchmark.engine.data import ShareGPT, Textfile, Random
+from flexible_inference_benchmark.engine.data import (
+    ShareGPT,
+    ShareGPTSessions,
+    Textfile,
+    Random,
+    generate_system_prompts,
+)
 from flexible_inference_benchmark.engine.client import Client
 from flexible_inference_benchmark.engine.backend_functions import ASYNC_REQUEST_FUNCS
 from flexible_inference_benchmark.engine.workloads import WORKLOADS_TYPES
@@ -531,6 +537,85 @@ def add_benchmark_subparser(subparsers: argparse._SubParsersAction) -> Any:  # t
         "--dataset-path", type=str, default=None, help="Path to the dataset."
     )
 
+    benchmark_parser.add_argument(
+        "--multi-turn",
+        action="store_true",
+        help="Replay ShareGPT conversations as multi-turn chat sessions: each session sends its human turns "
+        "in order, with the earlier turns and their recorded replies as history. Requires a chat backend.",
+    )
+
+    benchmark_parser.add_argument(
+        "--num-sessions",
+        type=int,
+        default=None,
+        help="Number of sessions to replay with --multi-turn. Session start times follow the request distribution.",
+    )
+
+    benchmark_parser.add_argument(
+        "--max-turns-per-session",
+        type=int,
+        default=None,
+        help="Cap on the turns replayed per session.",
+    )
+
+    benchmark_parser.add_argument(
+        "--session-max-context-tokens",
+        type=int,
+        default=None,
+        help="End a session before the turn whose prompt plus output would exceed this many tokens.",
+    )
+
+    benchmark_parser.add_argument(
+        "--session-max-output-tokens",
+        type=int,
+        default=None,
+        help="Cap on each turn's output tokens; the recorded reply replayed as history is cut to the same length.",
+    )
+
+    benchmark_parser.add_argument(
+        "--session-history",
+        type=str,
+        default="generated",
+        choices=["generated", "recorded"],
+        help="Replies a session sends back as history: the ones the server generated, as a real client does "
+        "(default), or the dataset's recorded ones, which keeps every run's prompts identical.",
+    )
+
+    benchmark_parser.add_argument(
+        "--session-think-time",
+        type=float,
+        default=0.0,
+        help="Seconds a session waits after a response before sending its next turn.",
+    )
+
+    benchmark_parser.add_argument(
+        "--session-header",
+        type=str,
+        default="X-Session-Id",
+        help="Header that carries the session id on every request of a session; an empty string sends none.",
+    )
+
+    benchmark_parser.add_argument(
+        "--system-prompt-len",
+        type=int,
+        default=0,
+        help="Tokens of a random system prompt prepended to every session (0: none).",
+    )
+
+    benchmark_parser.add_argument(
+        "--system-prompt-groups",
+        type=int,
+        default=1,
+        help="Number of distinct system prompts; sessions take them round-robin, so a group shares its prefix.",
+    )
+
+    benchmark_parser.add_argument(
+        "--record-response-header",
+        action="append",
+        default=[],
+        help="Response header to record per request (repeatable), e.g. x-smg-routed-worker-id.",
+    )
+
     benchmark_parser.add_argument("-m", "--model", type=str, help="Name of the model.")
 
     benchmark_parser.add_argument(
@@ -848,6 +933,23 @@ def parse_args() -> argparse.Namespace:
 
             args.request_distribution = ["poisson", "inf"]
 
+        if args.multi_turn:
+            if not args.dataset_name.startswith("sharegpt"):
+                fail("Multi-turn sessions are replayed from a ShareGPT dataset")
+            if args.backend != "openai-chat":
+                fail("Multi-turn sessions require the openai-chat backend")
+            if not args.num_sessions or args.num_sessions <= 0:
+                fail(
+                    "Number of sessions must be provided and positive for multi-turn sessions"
+                )
+            if args.wave:
+                fail("Varying requests are not supported with multi-turn sessions")
+            if args.num_of_imgs_per_req:
+                fail("Images are not supported with multi-turn sessions")
+            if args.system_prompt_groups <= 0:
+                fail("System prompt groups must be positive")
+            args.num_of_req = args.num_sessions
+
         if not (args.num_of_req or args.max_time_for_reqs):
             logger.info(
                 "Number of requests and max time for requests not provided. Defaulting to 1 request."
@@ -972,6 +1074,143 @@ def generate_fixed_validation_prompt(
     return validation_prompt, actual_tokens, output_tokens
 
 
+def build_client(args: argparse.Namespace, run_id: str) -> Client:
+    base_url = args.base_url.strip("/") if args.base_url else ""
+    endpoint = args.endpoint.strip("/") if args.endpoint else ""
+    if args.backend in GRPC_BACKENDS:
+        args.api_url = base_url
+    else:
+        args.api_url = f"{base_url}/{endpoint}" if endpoint else base_url
+
+    # JSON processing and validation handled in parse_args()
+    custom_prompt = args.json_prompt
+    json_schema = getattr(args, "json_schema", None)
+
+    return Client(
+        args.backend,
+        args.api_url,
+        args.base_url,
+        args.model,
+        args.best_of,
+        args.use_beam_search,
+        True if args.verbose else args.disable_tqdm,
+        args.https_ssl,
+        not args.disable_ignore_eos,
+        not args.disable_stream,
+        args.cookies,
+        args.verbose,
+        args.max_concurrent,
+        args.wave,
+        args.logprobs,
+        args.temperature,
+        args.top_p,
+        args.top_k,
+        run_id=run_id,
+        json_response=args.json_response,
+        custom_prompt=custom_prompt,
+        disable_thinking=args.disable_thinking,
+        json_schema=json_schema,
+        include_schema_in_prompt=getattr(args, "include_schema_in_prompt", False),
+        force_new_grpc_connection=getattr(args, "force_new_grpc_connection", False),
+        force_new_http_connection=getattr(args, "force_new_http_connection", False),
+        lazy_grpc_connection=not getattr(args, "eager_grpc_connection", False),
+    )
+
+
+def send_validation_requests(
+    client: Client,
+    args: argparse.Namespace,
+    tokenizer: PreTrainedTokenizerBase,
+    validation_media: List[str],
+) -> None:
+    # Generate fixed-size validation prompt instead of using first request
+    validation_prompt_data = generate_fixed_validation_prompt(
+        tokenizer, args.validation_prompt_tokens
+    )
+
+    logger.info(
+        (
+            f"Sending {args.num_validation_reqs} request(s) for validation and warmup "
+            f"(fixed size: {validation_prompt_data[1]} input tokens)."
+        )
+    )
+    for _ in range(args.num_validation_reqs):
+        validate_endpoint = asyncio.run(
+            client.validate_url_endpoint(validation_prompt_data, validation_media)
+        )
+        if not validate_endpoint.success:
+            logger.info(f"{validate_endpoint.error}.\nExiting benchmark ....")
+            sys.exit(1)
+
+
+def run_multi_turn(args: argparse.Namespace, run_id: str, span: Any) -> None:
+    tokenizer_id = args.tokenizer if args.tokenizer else args.model
+    tokenizer: PreTrainedTokenizerBase = select_tokenizer(
+        tokenizer_id, args.tokenizer_mode
+    )
+    system_prompts = (
+        generate_system_prompts(
+            tokenizer, args.system_prompt_groups, args.system_prompt_len
+        )
+        if args.system_prompt_len
+        else None
+    )
+    sessions = ShareGPTSessions(
+        args.dataset_path,
+        tokenizer,
+        max_turns=args.max_turns_per_session,
+        max_context_tokens=args.session_max_context_tokens,
+        max_output_tokens=args.session_max_output_tokens,
+        system_prompts=system_prompts,
+    ).generate_sessions(args.num_sessions)
+    start_times = generate_request_times(args)[: len(sessions)]
+    sessions = sessions[: len(start_times)]
+    num_requests = sum(len(s.turns) for s in sessions)
+    logger.info(
+        f"Replaying {len(sessions)} sessions with {num_requests} turns in total."
+    )
+    set_max_open_files(num_requests + 256)
+
+    client = build_client(args, run_id)
+    client_verbose_value = client.verbose
+    client.verbose = False
+    send_validation_requests(client, args, tokenizer, [])
+    client.verbose = client_verbose_value
+
+    logger.info("Beginning benchmark.")
+    t = time.perf_counter()
+    inputs, output_list = asyncio.run(
+        client.benchmark_sessions(
+            sessions,
+            start_times,
+            args.session_header or None,
+            args.record_response_header,
+            args.session_think_time,
+            replay_generated=args.session_history == "generated",
+        )
+    )
+    benchmark_time = time.perf_counter() - t
+
+    output = {
+        "backend": args.backend,
+        "time": benchmark_time,
+        "multi_turn": True,
+        "summary": [o.generated_text for o in output_list],
+        "outputs": [o.model_dump() for o in output_list],
+        "inputs": inputs,
+        "tokenizer": tokenizer_id,
+        "stream": not args.disable_stream,
+    }
+    metrics = calculate_metrics(
+        output["inputs"], output["outputs"], output["time"], tokenizer, output["stream"]
+    )
+    if span:
+        span.set_attribute("fib.metrics", json.dumps(metrics))
+    if args.output_file:
+        with open(args.output_file, "w") as f:
+            f.write(json.dumps(output, indent=4))
+
+
 def run_main(args: argparse.Namespace) -> None:
     if args.workload_type:
         workload_type = WORKLOADS_TYPES[args.workload_type]()
@@ -1011,6 +1250,10 @@ def run_main(args: argparse.Namespace) -> None:
     )
 
     with otel_span as span:
+        if args.multi_turn:
+            run_multi_turn(args, run_id, span)
+            return
+
         requests_times = generate_request_times(args)
         size = len(requests_times)
         requests_media = generate_request_media(
@@ -1032,69 +1275,13 @@ def run_main(args: argparse.Namespace) -> None:
 
         set_max_open_files(min_length + 256)
 
-        base_url = args.base_url.strip("/") if args.base_url else ""
-        endpoint = args.endpoint.strip("/") if args.endpoint else ""
-        if args.backend in GRPC_BACKENDS:
-            args.api_url = base_url
-        else:
-            args.api_url = f"{base_url}/{endpoint}" if endpoint else base_url
-
-        # JSON processing and validation handled in parse_args()
-        custom_prompt = args.json_prompt
-        json_schema = getattr(args, "json_schema", None)
-
-        client = Client(
-            args.backend,
-            args.api_url,
-            args.base_url,
-            args.model,
-            args.best_of,
-            args.use_beam_search,
-            True if args.verbose else args.disable_tqdm,
-            args.https_ssl,
-            not args.disable_ignore_eos,
-            not args.disable_stream,
-            args.cookies,
-            args.verbose,
-            args.max_concurrent,
-            args.wave,
-            args.logprobs,
-            args.temperature,
-            args.top_p,
-            args.top_k,
-            run_id=run_id,
-            json_response=args.json_response,
-            custom_prompt=custom_prompt,
-            disable_thinking=args.disable_thinking,
-            json_schema=json_schema,
-            include_schema_in_prompt=getattr(args, "include_schema_in_prompt", False),
-            force_new_grpc_connection=getattr(args, "force_new_grpc_connection", False),
-            force_new_http_connection=getattr(args, "force_new_http_connection", False),
-            lazy_grpc_connection=not getattr(args, "eager_grpc_connection", False),
-        )
+        client = build_client(args, run_id)
         # disable verbose output for validation of the endpoint. This is done to avoid confusion on terminal output.
         client_verbose_value = client.verbose
         client.verbose = False
 
-        # Generate fixed-size validation prompt instead of using first request
-        validation_prompt_data = generate_fixed_validation_prompt(
-            tokenizer, args.validation_prompt_tokens
-        )
         validation_media = requests_media[0][0] if requests_media[0] else []
-
-        logger.info(
-            (
-                f"Sending {args.num_validation_reqs} request(s) for validation and warmup "
-                f"(fixed size: {validation_prompt_data[1]} input tokens)."
-            )
-        )
-        for _ in range(args.num_validation_reqs):
-            validate_endpoint = asyncio.run(
-                client.validate_url_endpoint(validation_prompt_data, validation_media)
-            )
-            if not validate_endpoint.success:
-                logger.info(f"{validate_endpoint.error}.\nExiting benchmark ....")
-                sys.exit(1)
+        send_validation_requests(client, args, tokenizer, validation_media)
 
         if args.profile:
             logger.info("Starting the Torch profiler.")
