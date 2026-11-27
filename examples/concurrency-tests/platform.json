@@ -1,0 +1,17 @@
+{
+    "backend": "vllm",
+    "base_url": "https://testmig.5622c1de.c-12.centml.org",
+    "endpoint": "/openai/v1/completions",
+    "model": "Qwen/Qwen2-VL-2B-Instruct",
+    "seed": 123123,
+    "tokenizer": "Qwen/Qwen2-VL-2B-Instruct",
+    "dataset_name": "sharegpt",
+    "num_of_req": 2500,
+    "max_concurrent": 5,
+    "request_rate": 10,
+    "request_distribution": ["poisson", 5],
+    "temperature": 0.0,
+    "disable_stream": false,
+    "num_validation_reqs": 2,
+    "output_file": "concurrency-low-results.json"
+}
